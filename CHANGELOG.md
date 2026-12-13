@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated development tooling: `@arethetypeswrong/cli` to 0.18.6 and ESLint to 10.17.0.
 - Updated development tooling: `@types/node` to 26.6.11, ESLint to 10.16.0, and
   `eslint-config-prettier` to 10.1.9.
 
