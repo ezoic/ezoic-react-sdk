@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated development tooling: Prettier to 3.10.3 and `typescript-eslint` to 8.76.0.
+  Development lockfiles now resolve `semver` 6.3.2 / 7.8.6 (GHSA-rfgr-cjwv-66j6); the
+  published package has no runtime dependencies and is unaffected.
 - Updated development tooling: `@arethetypeswrong/cli` to 0.18.6 and ESLint to 10.17.0.
 - Updated development tooling: `@types/node` to 26.6.11, ESLint to 10.16.0, and
   `eslint-config-prettier` to 10.1.9.
