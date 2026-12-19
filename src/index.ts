@@ -92,6 +92,7 @@ export type {
   TcfApi,
   EzRewardedAdsApi,
   EzoicRewardedPlacements,
+  EzoicRewardedCallOptions,
   EzoicRewardedRequestConfig,
   EzoicRewardedShowConfig,
   EzoicRewardedRequestAndShowConfig,
@@ -104,4 +105,12 @@ export type {
   EzoicVideoDefineEntry,
   OpenVideoPlayerEntry,
 } from './types';
+export { useEzoicGame } from './useEzoicGame';
+export type {
+  UseEzoicGameOptions,
+  EzoicGameLifecycle,
+  EzoicGameCommercialOptions,
+  EzoicGameRewardedOptions,
+  EzoicGameBreakOutcome,
+} from './useEzoicGame';
 export { VERSION } from './version';

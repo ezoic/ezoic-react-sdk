@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { StrictMode, useEffect } from 'react';
 import { act, cleanup, render, renderHook } from '@testing-library/react';
 import { useEzoicRewarded, resetRewardedRuntimeInitForTests } from './useEzoicRewarded';
 import { acquirePlaceholder, resetAdManagerState } from './adManager';
-import { REWARDED_EVENTS } from './rewarded';
-import type { EzoicCommandQueue, EzoicRewardedPlacements, EzoicWindow } from './types';
+import { REWARDED_EVENTS, requestRewarded, showRewarded } from './rewarded';
+import type {
+  EzoicCommandQueue,
+  EzoicRewardedPlacements,
+  EzoicRewardedShowOutcome,
+  EzoicWindow,
+} from './types';
 
 const LOADER_URL = 'https://go.example-host.com/porpoiseant/ezadloadrewarded.js';
 
@@ -404,6 +410,135 @@ describe('useEzoicRewarded', () => {
     // Dispatching after unmount must not throw and must not update the snapshot.
     window.dispatchEvent(new Event(REWARDED_EVENTS.DISPLAYED));
     expect(result.current.displayed).toBe(false);
+  });
+
+  it('uses the hook loader deadline and retires timed out commands', async () => {
+    vi.useFakeTimers();
+    const { result } = renderHook(() =>
+      useEzoicRewarded({ loaderUrl: LOADER_URL, loaderTimeoutMs: 25 }),
+    );
+    const promise = result.current.request();
+    const rejected = expect(promise).rejects.toThrow(/timed out/);
+    const commands = [
+      ...((window as unknown as EzoicWindow).ezRewardedAds!.cmd as Array<() => void>),
+    ];
+    act(() => vi.advanceTimersByTime(25));
+    await rejected;
+    const api = installRewardedAds(true);
+    act(() => commands.forEach((run) => run()));
+    expect(api.request).not.toHaveBeenCalled();
+  });
+
+  it('aborts queued work on unmount and blocks retained methods', async () => {
+    const { result, unmount } = renderHook(() => useEzoicRewarded({ loaderUrl: LOADER_URL }));
+    const request = result.current.request;
+    const promise = request();
+    const rejected = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    const commands = [
+      ...((window as unknown as EzoicWindow).ezRewardedAds!.cmd as Array<() => void>),
+    ];
+    unmount();
+    await rejected;
+    const api = installRewardedAds(true);
+    commands.forEach((run) => run());
+    await expect(request()).rejects.toMatchObject({ name: 'AbortError' });
+    expect(api.request).not.toHaveBeenCalled();
+    await expect(requestRewarded()).resolves.toMatchObject({ status: true });
+  });
+
+  it('aborts active result delivery without releasing the native ad lock', async () => {
+    let finish!: (data: EzoicRewardedShowOutcome) => void;
+    installRewardedAds(true);
+    (window as unknown as EzoicWindow).ezRewardedAds!.show = (cb) => {
+      finish = cb;
+    };
+    const { result, unmount } = renderHook(() => useEzoicRewarded());
+    const reward = vi.fn();
+    const promise = result.current.show().then(reward);
+    const rejected = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    unmount();
+    await rejected;
+    await expect(showRewarded()).rejects.toThrow(/busy/);
+    finish({ status: true, reward: true, msg: 'closed' });
+    expect(reward).not.toHaveBeenCalled();
+    await expect(requestRewarded()).resolves.toMatchObject({ status: true });
+  });
+
+  it('combines caller abort with mount scope and permits a fresh call', async () => {
+    const { result } = renderHook(() => useEzoicRewarded({ loaderUrl: LOADER_URL }));
+    const controller = new AbortController();
+    const promise = result.current.request(undefined, { signal: controller.signal });
+    const rejected = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    controller.abort();
+    await rejected;
+    installRewardedAds(true);
+    await expect(result.current.request()).resolves.toMatchObject({ status: true });
+  });
+
+  it('does not rerun an ad effect when lifecycle state changes', () => {
+    installRewardedAds(true);
+    const start = vi.fn();
+    renderHook(() => {
+      const { request } = useEzoicRewarded();
+      useEffect(() => {
+        start();
+      }, [request]);
+    });
+    emit(REWARDED_EVENTS.INITIATED);
+    emit(REWARDED_EVENTS.DISPLAYED);
+    emit(REWARDED_EVENTS.CLOSED);
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes queued readiness and promise work on unmount', async () => {
+    const { result, unmount } = renderHook(() => useEzoicRewarded({ loaderUrl: LOADER_URL }));
+    const promise = result.current.request();
+    const rejected = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    const queue = (window as unknown as EzoicWindow).ezRewardedAds!.cmd as Array<() => void>;
+    unmount();
+    await rejected;
+    expect(queue).toHaveLength(0);
+  });
+
+  it('supports StrictMode effect remounts', async () => {
+    installRewardedAds(true);
+    const { result } = renderHook(() => useEzoicRewarded(), { wrapper: StrictMode });
+    await expect(result.current.request()).resolves.toMatchObject({ status: true });
+  });
+
+  it('does not launch queued content lockers after unmount', () => {
+    const { result, unmount } = renderHook(() => useEzoicRewarded({ loaderUrl: LOADER_URL }));
+    const action = vi.fn();
+    result.current.contentLocker(action);
+    const commands = [
+      ...((window as unknown as EzoicWindow).ezRewardedAds!.cmd as Array<() => void>),
+    ];
+    unmount();
+    installRewardedAds(true);
+    const locker = vi.fn();
+    (window as unknown as EzoicWindow).ezRewardedAds!.contentLocker = locker;
+    commands.forEach((run) => run());
+    expect(locker).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('does not deliver a content locker reward or ready callback after unmount', () => {
+    installRewardedAds(true);
+    let action!: string | (() => void);
+    let ready!: ((data: { status: boolean; msg: string }) => void) | null | undefined;
+    (window as unknown as EzoicWindow).ezRewardedAds!.contentLocker = (next, config) => {
+      action = next;
+      ready = config?.readyCallback;
+    };
+    const onReward = vi.fn();
+    const onReady = vi.fn();
+    const { result, unmount } = renderHook(() => useEzoicRewarded());
+    result.current.contentLocker(onReward, { readyCallback: onReady });
+    unmount();
+    if (typeof action === 'function') action();
+    ready?.({ status: true, msg: 'ready' });
+    expect(onReward).not.toHaveBeenCalled();
+    expect(onReady).not.toHaveBeenCalled();
   });
 
   it('exposes methods wired to the rewarded module', async () => {

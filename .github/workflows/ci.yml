@@ -45,6 +45,27 @@ jobs:
         working-directory: examples
       - run: npm run build
         working-directory: examples
+  game-starters:
+    name: Game starter (${{ matrix.starter }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        starter: [react-vite, nextjs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm ci
+        working-directory: starters/${{ matrix.starter }}
+      - run: npm test
+        working-directory: starters/${{ matrix.starter }}
+      - run: npm run build
+        working-directory: starters/${{ matrix.starter }}
   react19:
     name: React 19 compatibility
     runs-on: ubuntu-latest

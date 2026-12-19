@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { hasMountedPlacements } from './adManager';
 import {
   REWARDED_EVENTS,
@@ -10,11 +10,11 @@ import {
   requestAndShowRewarded,
   requestRewarded,
   requestRewardedWithOverlay,
-  rewardedContentLocker,
   showRewarded,
 } from './rewarded';
 import type {
   EzoicContentLockerConfig,
+  EzoicRewardedCallOptions,
   EzoicRewardedOverlayConfig,
   EzoicRewardedOverlayText,
   EzoicRewardedPlacements,
@@ -45,15 +45,25 @@ export interface EzoicRewardedApi extends EzoicRewardedState {
   /** Records a rewarded implementation is present (tracking only). */
   register: () => void;
   /** Pre-fetches an ad without showing it. */
-  request: (config?: EzoicRewardedRequestConfig) => Promise<EzoicRewardedRequestOutcome>;
+  request: (
+    config?: EzoicRewardedRequestConfig,
+    options?: EzoicRewardedCallOptions,
+  ) => Promise<EzoicRewardedRequestOutcome>;
   /** Shows an ad pre-fetched by {@link EzoicRewardedApi.request}. */
-  show: (config?: EzoicRewardedShowConfig) => Promise<EzoicRewardedShowOutcome>;
+  show: (
+    config?: EzoicRewardedShowConfig,
+    options?: EzoicRewardedCallOptions,
+  ) => Promise<EzoicRewardedShowOutcome>;
   /** Requests and immediately shows an ad (no call-to-action modal). */
-  requestAndShow: (config?: EzoicRewardedRequestAndShowConfig) => Promise<EzoicRewardedShowOutcome>;
+  requestAndShow: (
+    config?: EzoicRewardedRequestAndShowConfig,
+    options?: EzoicRewardedCallOptions,
+  ) => Promise<EzoicRewardedShowOutcome>;
   /** Requests and shows an ad behind a call-to-action overlay (recommended). */
   requestWithOverlay: (
     text?: EzoicRewardedOverlayText,
     config?: EzoicRewardedOverlayConfig,
+    options?: EzoicRewardedCallOptions,
   ) => Promise<EzoicRewardedShowOutcome>;
   /** Gates an action (URL or function) behind watching a rewarded ad. */
   contentLocker: (action: string | (() => void), config?: EzoicContentLockerConfig) => void;
@@ -75,6 +85,8 @@ export interface UseEzoicRewardedOptions {
    * {@link useEzoicRewarded}), so a per-site URL is neither needed nor correct.
    */
   loaderUrl?: string;
+  /** Loader wait deadline; defaults to 15000ms. Does not limit active playback. */
+  loaderTimeoutMs?: number;
 
   /**
    * Site-wide rewarded placement toggles forwarded to
@@ -323,8 +335,42 @@ const INITIAL_STATE: EzoicRewardedState = {
  * ```
  */
 export function useEzoicRewarded(options: UseEzoicRewardedOptions = {}): EzoicRewardedApi {
-  const { loaderUrl, placements } = options;
+  const { loaderUrl, placements, loaderTimeoutMs } = options;
   const [state, setState] = useState<EzoicRewardedState>(INITIAL_STATE);
+  const lifetime = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    return () => controller.abort();
+  }, []);
+
+  const scopedCall = useCallback(
+    <T>(
+      call: (options: EzoicRewardedCallOptions) => Promise<T>,
+      callOptions: EzoicRewardedCallOptions = {},
+    ): Promise<T> => {
+      const mountSignal = lifetime.current?.signal;
+      if (!mountSignal || mountSignal.aborted) {
+        return Promise.reject(new DOMException('Rewarded hook is not mounted.', 'AbortError'));
+      }
+      const controller = new AbortController();
+      const abort = (): void => controller.abort();
+      const signals = [mountSignal, callOptions.signal].filter((signal): signal is AbortSignal =>
+        Boolean(signal),
+      );
+      signals.forEach((signal) => {
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+      });
+      return call({
+        loaderTimeoutMs: callOptions.loaderTimeoutMs ?? loaderTimeoutMs,
+        signal: controller.signal,
+      }).finally(() => {
+        signals.forEach((signal) => signal.removeEventListener('abort', abort));
+      });
+    },
+    [loaderTimeoutMs],
+  );
 
   // Keep the latest placements in a ref so the init effect can read them without
   // depending on an unstable inline object (which would churn the effect).
@@ -374,6 +420,7 @@ export function useEzoicRewarded(options: UseEzoicRewardedOptions = {}): EzoicRe
     // the loader is ready (or immediately if it already loaded). This handles an
     // arbitrarily slow loader with no polling.
     pushToRewardedCmd(markReady);
+    const readyQueue = w.ezRewardedAds?.cmd;
 
     const onInitiated = (): void => {
       if (cancelled) return;
@@ -401,23 +448,48 @@ export function useEzoicRewarded(options: UseEzoicRewardedOptions = {}): EzoicRe
 
     return () => {
       cancelled = true;
+      if (Array.isArray(readyQueue)) {
+        const index = readyQueue.indexOf(markReady);
+        if (index !== -1) readyQueue.splice(index, 1);
+      }
       window.removeEventListener(REWARDED_EVENTS.INITIATED, onInitiated);
       window.removeEventListener(REWARDED_EVENTS.DISPLAYED, onDisplayed);
       window.removeEventListener(REWARDED_EVENTS.CLOSED, onClosed);
     };
   }, []);
 
-  return useMemo<EzoicRewardedApi>(
+  const methods = useMemo<Omit<EzoicRewardedApi, keyof EzoicRewardedState>>(
     () => ({
-      ...state,
       register: registerRewarded,
-      request: requestRewarded,
-      show: showRewarded,
-      requestAndShow: requestAndShowRewarded,
-      requestWithOverlay: requestRewardedWithOverlay,
-      contentLocker: rewardedContentLocker,
+      request: (config, opts) => scopedCall((scope) => requestRewarded(config, scope), opts),
+      show: (config, opts) => scopedCall((scope) => showRewarded(config, scope), opts),
+      requestAndShow: (config, opts) =>
+        scopedCall((scope) => requestAndShowRewarded(config, scope), opts),
+      requestWithOverlay: (text, config, opts) =>
+        scopedCall((scope) => requestRewardedWithOverlay(text, config, scope), opts),
+      contentLocker: (action, config) => {
+        const signal = lifetime.current?.signal;
+        if (!signal || signal.aborted) return;
+        pushToRewardedCmd(() => {
+          if (signal.aborted) return;
+          const guardedAction = (): void => {
+            if (signal.aborted) return;
+            if (typeof action === 'function') action();
+            else window.location.assign(action);
+          };
+          (window as unknown as EzoicWindow).ezRewardedAds?.contentLocker?.(guardedAction, {
+            ...config,
+            readyCallback: config?.readyCallback
+              ? (outcome) => {
+                  if (!signal.aborted) config.readyCallback?.(outcome);
+                }
+              : config?.readyCallback,
+          });
+        });
+      },
       initRewardedAds,
     }),
-    [state],
+    [scopedCall],
   );
+  return useMemo(() => ({ ...state, ...methods }), [state, methods]);
 }

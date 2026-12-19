@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  REWARDED_EVENTS,
   ensureRewardedScript,
   initRewardedAds,
   pushToRewardedCmd,
@@ -11,7 +10,7 @@ import {
   rewardedContentLocker,
   showRewarded,
 } from './rewarded';
-import type { EzoicCommandQueue, EzoicWindow } from './types';
+import type { EzoicCommandQueue, EzoicWindow, EzoicRewardedShowOutcome } from './types';
 
 const LOADER_URL = 'https://go.example-host.com/porpoiseant/ezadloadrewarded.js';
 
@@ -69,15 +68,8 @@ afterEach(() => {
   document.body.innerHTML = '';
   delete (window as unknown as EzoicWindow).ezRewardedAds;
   delete (window as unknown as EzoicWindow).ezstandalone;
+  vi.useRealTimers();
   vi.restoreAllMocks();
-});
-
-describe('REWARDED_EVENTS', () => {
-  it('exposes the verified rewarded window event names', () => {
-    expect(REWARDED_EVENTS.INITIATED).toBe('ezRewardedInitiated');
-    expect(REWARDED_EVENTS.DISPLAYED).toBe('ezRewardedDisplayed');
-    expect(REWARDED_EVENTS.CLOSED).toBe('ezRewardedClosed');
-  });
 });
 
 describe('pushToRewardedCmd', () => {
@@ -178,7 +170,11 @@ describe('promise wrappers resolve with the native callback outcome', () => {
     const api = installRewardedAds();
     const outcome = await requestAndShowRewarded({ rewardOnNoFill: true });
     expect(outcome).toEqual({ status: true, reward: true, msg: 'ad closed' });
-    expect(api.requestAndShow).toHaveBeenCalledWith(expect.any(Function), { rewardOnNoFill: true });
+    expect(api.requestAndShow).toHaveBeenCalledWith(expect.any(Function), {
+      rewardOnNoFill: true,
+      alwaysCallback: true,
+      reportFlowErrors: true,
+    });
   });
 
   it('requestRewardedWithOverlay forwards overlay text and config', async () => {
@@ -188,6 +184,8 @@ describe('promise wrappers resolve with the native callback outcome', () => {
     expect(outcome.reward).toBe(false);
     expect(api.requestWithOverlay).toHaveBeenCalledWith(expect.any(Function), text, {
       rewardName: 'article',
+      alwaysCallback: true,
+      reportFlowErrors: true,
     });
   });
 });
@@ -198,14 +196,393 @@ describe('promise wrappers guard against a missing method', () => {
     await expect(requestRewarded()).rejects.toThrow(/window\.ezRewardedAds\.request/);
   });
 
-  it('queues the call (promise stays pending) when the loader has not loaded', () => {
-    delete (window as unknown as EzoicWindow).ezRewardedAds;
-    const p = requestRewarded();
-    // Guard against any late rejection surfacing as an unhandled rejection.
-    p.catch(() => undefined);
-    const w = window as unknown as EzoicWindow;
-    expect((w.ezRewardedAds!.cmd as unknown as unknown[]).length).toBe(1);
+  it('rejects a missing loader at the default deadline and retires late commands', async () => {
+    vi.useFakeTimers();
+    const promise = requestRewarded();
+    const rejected = expect(promise).rejects.toThrow(/timed out/);
+    const queue = (window as unknown as EzoicWindow).ezRewardedAds!.cmd as Array<() => void>;
+    const retained = queue[0]!;
+    vi.advanceTimersByTime(15000);
+    await rejected;
+    expect(queue).toHaveLength(0);
+    const api = installRewardedAds();
+    retained();
+    expect(api.request).not.toHaveBeenCalled();
+    await expect(requestRewarded()).resolves.toMatchObject({ status: true });
+    expect(vi.getTimerCount()).toBe(0);
   });
+});
+
+describe('bounded rewarded calls', () => {
+  const outcome = { status: true, reward: true, msg: 'closed' };
+
+  it.each([0, -1, NaN, Infinity, 2147483648])(
+    'rejects invalid deadline %s without queuing',
+    async (loaderTimeoutMs) => {
+      await expect(requestRewarded(undefined, { loaderTimeoutMs })).rejects.toThrow(
+        /loaderTimeoutMs/,
+      );
+      expect((window as unknown as EzoicWindow).ezRewardedAds).toBeUndefined();
+    },
+  );
+
+  it('runs a late loader once before its deadline and clears the timer', async () => {
+    vi.useFakeTimers();
+    const promise = requestRewarded(undefined, { loaderTimeoutMs: 100 });
+    const queue = (window as unknown as EzoicWindow).ezRewardedAds!.cmd as Array<() => void>;
+    const run = queue[0]!;
+    vi.advanceTimersByTime(99);
+    const api = installRewardedAds();
+    run();
+    run();
+    await expect(promise).resolves.toMatchObject({ status: true });
+    expect(api.request).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([LOADER_URL, 'https://custom.example.com/custom-reward.js'])(
+    'rejects script error for %s promptly',
+    async (url) => {
+      vi.useFakeTimers();
+      ensureRewardedScript(url);
+      const promise = requestRewarded();
+      const rejected = expect(promise).rejects.toThrow(/failed to load/);
+      document.querySelector('script[src]')!.dispatchEvent(new Event('error'));
+      await rejected;
+      expect(vi.getTimerCount()).toBe(0);
+      await expect(requestRewarded()).rejects.toThrow(/failed to load/);
+    },
+  );
+
+  it('allows a recovered loader while the old failed script remains', async () => {
+    ensureRewardedScript(LOADER_URL);
+    const first = requestRewarded();
+    const rejected = expect(first).rejects.toThrow(/failed to load/);
+    const queue = (window as unknown as EzoicWindow).ezRewardedAds!.cmd as Array<() => void>;
+    const abandoned = queue[0]!;
+    const script = document.querySelector('script[src]')!;
+    script.dispatchEvent(new Event('error'));
+    await rejected;
+    const api = installRewardedAds();
+    abandoned();
+    expect(api.request).not.toHaveBeenCalled();
+    await expect(requestRewarded()).resolves.toMatchObject({ status: true });
+    expect(script.isConnected).toBe(true);
+    expect(api.request).toHaveBeenCalledTimes(1);
+  });
+
+  it('detects errors from a pre-included custom loader', async () => {
+    const script = document.createElement('script');
+    script.src = 'https://custom.example.com/custom.js?cached=1';
+    document.head.appendChild(script);
+    ensureRewardedScript('https://custom.example.com/custom.js');
+    const promise = requestRewarded();
+    const rejected = expect(promise).rejects.toThrow(/failed to load/);
+    script.dispatchEvent(new Event('error'));
+    await rejected;
+  });
+
+  it.each(['no fill', 'user cancelled'])(
+    'forces terminal callback for %s even with explicit false',
+    async (msg) => {
+      const result = { status: false, reward: false, msg };
+      const native = vi.fn(
+        (
+          callback: (data: EzoicRewardedShowOutcome) => void,
+          config?: { alwaysCallback?: boolean },
+        ) => {
+          if (config?.alwaysCallback) callback(result);
+        },
+      );
+      const overlay = vi.fn(
+        (
+          callback: (data: EzoicRewardedShowOutcome) => void,
+          _text: unknown,
+          config?: { alwaysCallback?: boolean },
+        ) => {
+          if (config?.alwaysCallback) callback(result);
+        },
+      );
+      installRewardedAds({ requestAndShow: native, requestWithOverlay: overlay });
+      await expect(
+        requestAndShowRewarded({ alwaysCallback: false, rewardName: 'coins' }),
+      ).resolves.toEqual(result);
+      await expect(
+        requestRewardedWithOverlay(undefined, { alwaysCallback: false }),
+      ).resolves.toEqual(result);
+      expect(native).toHaveBeenCalledWith(expect.any(Function), {
+        alwaysCallback: true,
+        reportFlowErrors: true,
+        rewardName: 'coins',
+      });
+    },
+  );
+
+  it('settles a user cancel action without reward and releases the page lock', async () => {
+    let callback: ((data: EzoicRewardedShowOutcome) => void) | undefined;
+    let nativeConfig: { alwaysCallback?: boolean } | undefined;
+    const cancel = (): void => {
+      if (nativeConfig?.alwaysCallback) {
+        callback?.({ status: true, reward: false, msg: 'user cancelled' });
+      }
+    };
+    installRewardedAds({
+      requestWithOverlay: (
+        next: (data: EzoicRewardedShowOutcome) => void,
+        _text: unknown,
+        config?: { alwaysCallback?: boolean },
+      ) => {
+        callback = next;
+        nativeConfig = config;
+      },
+    });
+    const settled = vi.fn();
+    const promise = requestRewardedWithOverlay(undefined, { alwaysCallback: false }).then(
+      (outcome) => {
+        settled(outcome);
+        return outcome;
+      },
+    );
+    await Promise.resolve();
+    expect(settled).not.toHaveBeenCalled();
+    cancel();
+    await expect(promise).resolves.toEqual({
+      status: true,
+      reward: false,
+      msg: 'user cancelled',
+    });
+    expect(settled).toHaveBeenCalledTimes(1);
+    await expect(requestRewarded()).resolves.toMatchObject({ status: true });
+  });
+
+  it('aborts before dispatch and never runs the retained command', async () => {
+    const controller = new AbortController();
+    const promise = requestRewarded(undefined, { signal: controller.signal });
+    const rejected = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    const queue = (window as unknown as EzoicWindow).ezRewardedAds!.cmd as Array<() => void>;
+    const run = queue[0]!;
+    controller.abort();
+    await rejected;
+    expect(queue).toHaveLength(0);
+    const api = installRewardedAds();
+    run();
+    expect(api.request).not.toHaveBeenCalled();
+    await expect(requestRewarded()).resolves.toMatchObject({ status: true });
+  });
+
+  it('rejects an already aborted call without claiming the page lock', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    installRewardedAds();
+    await expect(showRewarded(undefined, { signal: controller.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(showRewarded()).resolves.toEqual(expect.objectContaining({ reward: true }));
+  });
+
+  it('rejects queued duplicates without sharing the first reward', async () => {
+    const controller = new AbortController();
+    const first = requestRewarded(undefined, { signal: controller.signal });
+    const rejected = expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(showRewarded()).rejects.toThrow(/busy/);
+    controller.abort();
+    await rejected;
+  });
+
+  it('holds the active lock after abort until native completion; old callbacks cannot release a new lock', async () => {
+    const callbacks: Array<(data: EzoicRewardedShowOutcome) => void> = [];
+    installRewardedAds({ show: vi.fn((callback) => callbacks.push(callback)) });
+    const controller = new AbortController();
+    const first = showRewarded(undefined, { signal: controller.signal });
+    const rejected = expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    controller.abort();
+    await rejected;
+    await expect(showRewarded()).rejects.toThrow(/busy/);
+    callbacks[0]!(outcome);
+    const second = showRewarded();
+    callbacks[0]!(outcome);
+    await expect(showRewarded()).rejects.toThrow(/busy/);
+    callbacks[1]!(outcome);
+    await expect(second).resolves.toEqual(outcome);
+  });
+
+  it('never times out active playback and resolves duplicate callbacks once', async () => {
+    vi.useFakeTimers();
+    let callback!: (data: EzoicRewardedShowOutcome) => void;
+    installRewardedAds({
+      show: vi.fn((cb) => {
+        callback = cb;
+      }),
+    });
+    const settled = vi.fn();
+    const promise = showRewarded(undefined, { loaderTimeoutMs: 10 }).then(settled);
+    vi.advanceTimersByTime(60000);
+    expect(settled).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(showRewarded()).rejects.toThrow(/busy/);
+    callback(outcome);
+    callback(outcome);
+    await promise;
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps later loader commands when a dispatched command fails', async () => {
+    const promise = requestRewarded();
+    const rejected = expect(promise).rejects.toThrow(/is not available/);
+    const next = vi.fn();
+    pushToRewardedCmd(next);
+    const queue = (window as unknown as EzoicWindow).ezRewardedAds!.cmd as Array<() => void>;
+    installRewardedAds({ request: undefined });
+    queue.forEach((run) => run());
+    await rejected;
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the lock when native invocation throws', async () => {
+    installRewardedAds({
+      request: () => {
+        throw new Error('native failed');
+      },
+    });
+    await expect(requestRewarded()).rejects.toThrow('native failed');
+    installRewardedAds();
+    await expect(requestRewarded()).resolves.toMatchObject({ status: true });
+  });
+});
+
+describe('rewarded input and foreign-flow contracts', () => {
+  it.each([
+    null,
+    false,
+    'bad',
+    [],
+    { minCPM: 'bad' },
+    { minCPM: Infinity },
+    { rewardAmount: NaN },
+    { rewardAmount: '1' },
+    { rewardType: false },
+    { rewardName: 3 },
+    { alwaysCallback: 'yes' },
+    { rewardOnNoFill: 1 },
+    { loadingOverlay: null },
+    { lockScroll: 'yes' },
+    { dontAsk: 1 },
+    { userInfo: null },
+    { userInfo: 'bad' },
+    { userInfo: [] },
+    { rewardKey: false },
+    { rewardCountdownText: {} },
+    { rewardOverlayText: 1 },
+    { theme: 'bad' },
+    { theme: [] },
+    { onRequestStart: 'bad' },
+    { onAdReady: false },
+    { onShowStart: 1 },
+    { skipNoFillOverlay: 'bad' },
+    { reportFlowErrors: 1 },
+  ])('rejects invalid config %j without native calls or a stuck lock', async (config) => {
+    const api = installRewardedAds();
+    for (const call of [
+      () => requestRewarded(config as never),
+      () => showRewarded(config as never),
+      () => requestAndShowRewarded(config as never),
+      () => requestRewardedWithOverlay(undefined, config as never),
+    ]) {
+      await expect(call()).rejects.toBeInstanceOf(TypeError);
+    }
+    for (const method of ['request', 'show', 'requestAndShow', 'requestWithOverlay']) {
+      expect(api[method]).not.toHaveBeenCalled();
+    }
+    await expect(requestRewarded()).resolves.toMatchObject({ status: true });
+  });
+
+  it.each([
+    null,
+    [],
+    'bad',
+    { header: 1 },
+    { accept: false },
+    { cancel: null },
+    { body: 'bad' },
+    { body: {} },
+    { body: [1] },
+  ])('rejects invalid overlay text %j and permits the next valid call', async (text) => {
+    const api = installRewardedAds();
+    await expect(requestRewardedWithOverlay(text as never)).rejects.toBeInstanceOf(TypeError);
+    expect(api.requestWithOverlay).not.toHaveBeenCalled();
+    await expect(requestRewardedWithOverlay({ body: ['Watch'] })).resolves.toMatchObject({
+      reward: false,
+    });
+  });
+
+  it('preserves valid native extension fields from JavaScript', async () => {
+    const api = installRewardedAds();
+    const config = {
+      rewardKey: 'coins',
+      rewardCountdownText: '{seconds}',
+      rewardOverlayText: 'Watch',
+      theme: { logo: false },
+      onRequestStart: vi.fn(),
+      onAdReady: vi.fn(),
+      onShowStart: vi.fn(),
+      skipNoFillOverlay: true,
+    };
+    await requestRewardedWithOverlay(undefined, config as never);
+    expect(api.requestWithOverlay).toHaveBeenCalledWith(expect.any(Function), undefined, {
+      ...config,
+      alwaysCallback: true,
+      reportFlowErrors: true,
+    });
+  });
+
+  it('rechecks queued input before dispatch when the caller mutates it', async () => {
+    const config = { rewardName: 'coins' };
+    const promise = showRewarded(config);
+    const rejected = expect(promise).rejects.toBeInstanceOf(TypeError);
+    const queue = (window as unknown as EzoicWindow).ezRewardedAds!.cmd as Array<() => void>;
+    Object.assign(config, { rewardName: false });
+    const api = installRewardedAds();
+    queue.forEach((run) => run());
+    await rejected;
+    expect(api.show).not.toHaveBeenCalled();
+    await expect(showRewarded()).resolves.toMatchObject({ reward: true });
+  });
+
+  it.each(['reward in progress', 'request superseded'])(
+    'never grants a no-fill reward for foreign flow: %s',
+    async (msg) => {
+      const respond = (
+        cb: (result: EzoicRewardedShowOutcome) => void,
+        config?: { reportFlowErrors?: boolean; alwaysCallback?: boolean; rewardOnNoFill?: boolean },
+      ): void => {
+        if (config?.reportFlowErrors && config.alwaysCallback) {
+          cb({ status: false, reward: false, msg });
+        } else if (config?.rewardOnNoFill) {
+          cb({ status: true, reward: true, msg: 'failed to load ad' });
+        }
+      };
+      installRewardedAds({
+        requestAndShow: respond,
+        requestWithOverlay: (
+          cb: Parameters<typeof respond>[0],
+          _text: unknown,
+          config: Parameters<typeof respond>[1],
+        ) => respond(cb, config),
+      });
+      const config = { rewardOnNoFill: true };
+      await expect(requestAndShowRewarded(config)).resolves.toEqual({
+        status: false,
+        reward: false,
+        msg,
+      });
+      await expect(requestRewardedWithOverlay(undefined, config)).resolves.toEqual({
+        status: false,
+        reward: false,
+        msg,
+      });
+      expect(config).toEqual({ rewardOnNoFill: true });
+    },
+  );
 });
 
 describe('fire-and-forget passthroughs', () => {

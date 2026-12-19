@@ -253,6 +253,14 @@ export interface EzoicRewardedPlacements {
   sideRails?: boolean;
 }
 
+/** Bounds loader waiting without timing out native playback. */
+export interface EzoicRewardedCallOptions {
+  /** Loader deadline in milliseconds; defaults to 15000. Valid range: >0 through 2147483647. */
+  loaderTimeoutMs?: number;
+  /** Cancels waiting/result delivery; cannot close an already visible native ad. */
+  signal?: AbortSignal;
+}
+
 /** Config for {@link EzRewardedAdsApi.request}. */
 export interface EzoicRewardedRequestConfig {
   /** Minimum floor price for the ad. `null` (default) uses the domain config. */
@@ -275,7 +283,7 @@ export interface EzoicRewardedShowConfig {
 export interface EzoicRewardedRequestAndShowConfig extends EzoicRewardedRequestConfig {
   /** Reward name for analytics tracking. */
   rewardName?: string;
-  /** Always invoke the callback, even when the reward is not granted. */
+  /** Native callback toggle. Promise wrappers always force true, including explicit false. */
   alwaysCallback?: boolean;
   /** Grant the reward even when the ad fails to fill. */
   rewardOnNoFill?: boolean;

@@ -24,6 +24,7 @@ npm run build   # tsc --noEmit && vite build
 npm run dev     # local dev server
 ```
 
-On localhost the Ezoic scripts are absent, so all SDK calls queue as no-ops and
-no ads render — every control still logs to the Event Log panel. To see live ads,
-serve the built app from an Ezoic-integrated domain.
+Without an Ezoic integration, ads do not fill. Rewarded promise calls reject if
+the loader fails or misses its deadline; the Event Log shows those errors. To
+see live ads, serve the built app from an Ezoic-integrated domain. For explicit
+test ads and game lifecycle examples, use the [game starters](../starters).

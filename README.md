@@ -8,7 +8,8 @@ standalone ad integration so a React app can manage consent scripts, display ad
 placeholders, single-page-app navigation, rewarded ads, and video without
 hand-writing the raw snippets.
 
-> **Status: 1.0, feature-complete.** This release ships the package foundation,
+> **Status: 1.2.** This release includes shared game hooks and bounded rewarded
+> loader waits, alongside the package foundation,
 > `<EzoicProvider>` for consent + script management, the `<EzoicAd>` display
 > component with batched `showAds` and the `useEzoic()` ad-serving passthroughs,
 > single-page-app routing (`useEzoicPageView`), zero-config location
@@ -434,13 +435,16 @@ function UnlockButton() {
   const { requestWithOverlay, displayed } = useEzoicRewarded();
 
   async function onClick() {
-    // Recommended flow: a call-to-action overlay explains the reward first.
-    const { reward, msg } = await requestWithOverlay(
-      { header: 'Unlock this article', body: ['Watch a short ad to continue.'] },
-      { rewardName: 'premium_article' },
-    );
-    if (reward) unlockContent();
-    else console.log('No reward:', msg); // no-fill, closed early, or cancelled
+    try {
+      const { reward, msg } = await requestWithOverlay(
+        { header: 'Unlock this article', body: ['Watch a short ad to continue.'] },
+        { rewardName: 'premium_article' },
+      );
+      if (reward) unlockContent();
+      else console.log('No reward:', msg);
+    } catch (error) {
+      console.error('Rewarded ad unavailable:', error);
+    }
   }
 
   return <button onClick={onClick}>{displayed ? 'Ad playing…' : 'Watch ad to unlock'}</button>;
@@ -470,8 +474,9 @@ Outcome shapes match the rewarded API:
 - `request(config?)` → `{ status, msg, adInfo? }` — pre-fetches an ad without showing it.
 - `show(config?)`, `requestAndShow(config?)`, `requestWithOverlay(text?, config?)`
   → `{ status, reward, msg, adInfo?, userInfo? }`. `reward` is `true` only when
-  the visitor earned the reward; it is `false` for no-fill, closed-early, and
-  cancelled outcomes (`msg` distinguishes them).
+  the visitor earned the reward; it is `false` for closed-early and cancelled
+  outcomes. No-fill also returns `false` unless the caller explicitly enables
+  `rewardOnNoFill` (`msg` distinguishes the outcome).
 - `contentLocker(action, config?)` gates an `action` (a URL to redirect to, or a
   function to run) behind watching an ad; use `config.readyCallback` to observe
   the ad becoming ready.
@@ -487,7 +492,70 @@ while turning off floating video.
 
 SSR-safe: on the server the hook returns its initial state and the promise
 wrappers reject with a clear "browser only" error rather than touching `window`.
-If the rewarded loader is missing, calls queue and never throw.
+Promise calls wait up to 15 seconds for the rewarded loader, then reject. Set
+`useEzoicRewarded({ loaderTimeoutMs: 10000 })` to change that deadline, or pass
+`{ loaderTimeoutMs, signal }` as the last argument to a promise method. The
+signal is an `AbortSignal`. A script error rejects waiting calls immediately.
+The deadline stops when the native method begins; it never cuts off a playing ad.
+
+Cancelled, timed-out and unmounted calls cannot start when a loader arrives late.
+Unmount also rejects pending hook promises with `AbortError` and suppresses late
+reward callbacks. It does not forcibly close a native ad already playing. Until
+that ad ends, another promise call rejects as busy. Duplicate calls receive their
+own busy error, so they cannot grant the same reward twice.
+
+`requestAndShow` and `requestWithOverlay` force `alwaysCallback: true`, including
+when a caller passes `false`: a promise needs the native no-fill/cancel callback
+to settle. Catch rejected promises for loader failures, aborts and busy calls.
+Fire-and-forget helpers retain their existing return types.
+
+### Web games
+
+`useEzoicGame` connects a React game to `@ezoic/game-sdk`. It uses the shared
+core for transport, test/live mode and ad results. It owns its core instance for
+the mounted hook; initialization runs in an effect, so server rendering is safe.
+
+```tsx
+import { useEzoicGame } from '@ezoic/react-sdk';
+
+const game = useEzoicGame({
+  mode: 'live',
+  lifecycle: {
+    isPaused: () => engine.paused,
+    pause: () => engine.pause(),
+    resume: () => engine.resume(),
+    isMuted: () => engine.muted,
+    mute: () => engine.mute(),
+    unmute: () => engine.unmute(),
+  },
+});
+
+async function earnLife() {
+  const result = await game.rewardedBreak({ rewardName: 'extra-life' });
+  if (result.success && result.rewarded) engine.addLife();
+}
+```
+
+The lifecycle callbacks pause and mute when the core reports that an ad starts.
+After success, no-fill, cancellation or cleanup, the hook restores only the
+states it changed. A game already paused stays paused; muted audio stays muted.
+A second click receives a busy failure instead of sharing the first reward.
+Unmount retires pending results and ignores late callbacks.
+
+Use `game.ready` and `game.busy` to gate controls, and show failed outcomes to the
+player. `commercialBreak` handles natural pauses between levels;
+`gameplayStart` and `gameplayStop` signal active play. Keep the lifecycle object
+connected to the game's own state, using refs where a React update is asynchronous.
+
+Use explicit `mode: 'test'` for development. Test outcomes are simulated and do
+not prove real ad fill. Live mode needs an approved Ezoic integration and consent;
+wrap a live top-page game in `<EzoicProvider>`. See the starter READMEs for setup.
+Changing `video` alone does not disable every site-wide video or Qubit format.
+
+Ready-to-run games are in [`starters/react-vite`](./starters/react-vite) and
+[`starters/nextjs`](./starters/nextjs). Both start in test mode and label test
+rewards. The Next.js game is a client component (`'use client'`); its page and
+layout can remain server components.
 
 ### Video
 
@@ -637,11 +705,11 @@ unmount. No manual queue calls are needed.
 | `isInterstitialAllowed()`                                           | `boolean \| undefined` — whether the interstitial is allowed (undefined until loaded).                                                                                                                                                                                                                                                                                                                                                    |
 | `setOutstreamAllowed(bool, opts?)`                                  | Allows/disallows floating outstream. Returns `Promise<boolean \| undefined>` (resolves the bundle result, or `undefined` if queued before load).                                                                                                                                                                                                                                                                                          |
 | `isOutstreamAllowed()`                                              | `boolean \| undefined` — whether floating outstream is allowed (undefined until loaded).                                                                                                                                                                                                                                                                                                                                                  |
-| `useEzoicRewarded({ placements?, loaderUrl? })`                     | Hook for rewarded ads. Default (runtime-served) mode needs no URL: it triggers `ezstandalone.initRewardedAds(placements)` once so Ezoic serves the loader. `loaderUrl` is an escape hatch for non-Ezoic-integrated pages (injects the loader; `placements` ignored). Returns `{ ready, initiated, displayed, closed, lastEvent, register, request, show, requestAndShow, requestWithOverlay, contentLocker, initRewardedAds }`. SSR-safe. |
-| `requestRewarded(config?)`                                          | Promise wrapper for `ezRewardedAds.request` → `{ status, msg, adInfo? }`.                                                                                                                                                                                                                                                                                                                                                                 |
-| `showRewarded(config?)`                                             | Promise wrapper for `ezRewardedAds.show` → `{ status, reward, msg, adInfo?, userInfo? }`.                                                                                                                                                                                                                                                                                                                                                 |
-| `requestAndShowRewarded(config?)`                                   | Promise wrapper for `ezRewardedAds.requestAndShow` (no call-to-action modal) → show outcome.                                                                                                                                                                                                                                                                                                                                              |
-| `requestRewardedWithOverlay(text?, cfg?)`                           | Promise wrapper for `ezRewardedAds.requestWithOverlay` (recommended CTA flow) → show outcome.                                                                                                                                                                                                                                                                                                                                             |
+| `useEzoicRewarded({ placements?, loaderUrl?, loaderTimeoutMs? })`   | Hook for rewarded ads. Default (runtime-served) mode needs no URL: it triggers `ezstandalone.initRewardedAds(placements)` once so Ezoic serves the loader. `loaderUrl` is an escape hatch for non-Ezoic-integrated pages (injects the loader; `placements` ignored). Returns `{ ready, initiated, displayed, closed, lastEvent, register, request, show, requestAndShow, requestWithOverlay, contentLocker, initRewardedAds }`. SSR-safe. |
+| `requestRewarded(config?, options?)`                                | Promise wrapper for `ezRewardedAds.request` → `{ status, msg, adInfo? }`.                                                                                                                                                                                                                                                                                                                                                                 |
+| `showRewarded(config?, options?)`                                   | Promise wrapper for `ezRewardedAds.show` → `{ status, reward, msg, adInfo?, userInfo? }`.                                                                                                                                                                                                                                                                                                                                                 |
+| `requestAndShowRewarded(config?, options?)`                         | Promise wrapper for `ezRewardedAds.requestAndShow` (no call-to-action modal) → show outcome.                                                                                                                                                                                                                                                                                                                                              |
+| `requestRewardedWithOverlay(text?, cfg?, options?)`                 | Promise wrapper for `ezRewardedAds.requestWithOverlay` (recommended CTA flow) → show outcome.                                                                                                                                                                                                                                                                                                                                             |
 | `rewardedContentLocker(action, config?)`                            | Gates `action` (URL or function) behind watching a rewarded ad; queues on the rewarded `cmd`.                                                                                                                                                                                                                                                                                                                                             |
 | `registerRewarded()`                                                | Records that a rewarded implementation is present (tracking only); queues on the rewarded `cmd`.                                                                                                                                                                                                                                                                                                                                          |
 | `initRewardedAds(placements?)`                                      | Configures site-wide rewarded formats and triggers the slot via `ezstandalone.initRewardedAds`. Every format defaults to enabled; only an explicit `false` disables one.                                                                                                                                                                                                                                                                  |
@@ -681,7 +749,9 @@ unmount. No manual queue calls are needed.
 - [x] Single-page-app routing helpers (`useEzoicPageView`)
 - [x] Zero-config location placements (`<EzoicAd location="…" />`)
 - [x] Consent + config passthroughs (`useEzoicConsent`, `config`, format toggles)
-- [x] Rewarded ads (`useEzoicRewarded`)
+- [x] Rewarded ads (`useEzoicRewarded`) with bounded loader waits
+- [x] Web game hooks (`useEzoicGame`) with shared game core
+- [x] React/Vite and Next.js game starters
 - [x] Video (Ezoic + Open Video)
 - [ ] Docs site + example app
 

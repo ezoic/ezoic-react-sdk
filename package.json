@@ -1,6 +1,6 @@
 {
   "name": "@ezoic/react-sdk",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Official Ezoic SDK for React — script management, display ads, SPA routing, rewarded ads, and video for Ezoic Ads.",
   "license": "MIT",
   "author": "Ezoic",
@@ -60,6 +60,9 @@
   "peerDependencies": {
     "react": ">=18",
     "react-dom": ">=18"
+  },
+  "dependencies": {
+    "@ezoic/game-sdk": "^1.0.0"
   },
   "publishConfig": {
     "access": "public"

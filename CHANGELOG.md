@@ -7,11 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-18
+
+### Added
+
+- `useEzoicGame` uses the shared `@ezoic/game-sdk` for game breaks, explicit test/live mode and gameplay signals. It preserves the prior game pause/audio state and retires stale results on unmount.
+- Runnable React/Vite and Next.js game starters, with explicit test mode and CI build checks.
+- `EzoicRewardedCallOptions` supports loader deadlines and `AbortSignal`; hook calls are scoped to the mounted component.
+
+### Fixed
+
+- Missing or blocked rewarded loaders reject within the loader deadline. Abandoned queued calls cannot start an ad when scripts arrive late. Active playback has no wrapper deadline.
+- Promise-based rewarded calls force native terminal callbacks so no-fill and cancellation settle. Duplicate calls reject independently and cannot share a reward.
+- Hook cleanup suppresses late reward delivery, while retaining the native ad lock until an active ad completes.
+- Replaced the constant-only rewarded event test with failure and lifecycle behavior checks.
+
 ### Changed
 
 - Updated development tooling: Prettier to 3.10.3 and `typescript-eslint` to 8.76.0.
   Development lockfiles now resolve `semver` 6.3.2 / 7.8.6 (GHSA-rfgr-cjwv-66j6); the
-  published package has no runtime dependencies and is unaffected.
+  dependency fix affects development tooling, not ad behavior.
 - Updated development tooling: `@arethetypeswrong/cli` to 0.18.6 and ESLint to 10.17.0.
 - Updated development tooling: `@types/node` to 26.6.11, ESLint to 10.16.0, and
   `eslint-config-prettier` to 10.1.9.

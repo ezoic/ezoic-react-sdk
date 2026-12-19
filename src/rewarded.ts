@@ -1,6 +1,7 @@
 import { pushToEzoicCmd } from './scripts';
 import type {
   EzRewardedAdsApi,
+  EzoicRewardedCallOptions,
   EzoicContentLockerConfig,
   EzoicRewardedOverlayConfig,
   EzoicRewardedOverlayText,
@@ -20,10 +21,9 @@ import type {
 // domain-handler host, with its own `cmd` queue independent of
 // `ezstandalone.cmd`. Every native method is callback-based, so the SDK wraps
 // them as promises that resolve when the native callback fires. The native code
-// always invokes the callback in normal operation (including no-fill, cancel,
-// and precondition failures), so these promises settle rather than hang — as
-// long as the rewarded loader is on the page. Inject it with
-// {@link ensureRewardedScript} (or pass `loaderUrl` to `useEzoicRewarded`).
+// needs alwaysCallback for terminal no-fill/cancel delivery; promise wrappers
+// force it on. Loader waiting is bounded, but active native playback is not.
+// Inject the loader with ensureRewardedScript or useEzoicRewarded's loaderUrl.
 // ---------------------------------------------------------------------------
 
 /** Window DOM events fired by the rewarded loader (not by `sa.min.js`). */
@@ -42,6 +42,23 @@ export const REWARDED_EVENTS = {
 
 /** Marks a `<script>` the SDK injected, so rewarded injection stays idempotent. */
 const MARKER_ATTR = 'data-ezoic-sdk';
+const knownLoaders = new WeakSet<HTMLScriptElement>();
+const failedLoaders = new WeakSet<HTMLScriptElement>();
+const activeCalls = new WeakMap<EzoicWindow, object>();
+
+function trackLoader(script: HTMLScriptElement): void {
+  if (knownLoaders.has(script)) return;
+  knownLoaders.add(script);
+  script.addEventListener('error', () => failedLoaders.add(script), { once: true });
+}
+
+function isLoader(script: HTMLScriptElement): boolean {
+  return (
+    knownLoaders.has(script) ||
+    script.getAttribute(MARKER_ATTR) === 'rewarded-loader' ||
+    script.src.includes(REWARDED_LOADER_PATH)
+  );
+}
 
 function getWindow(): EzoicWindow | undefined {
   return typeof window === 'undefined' ? undefined : (window as unknown as EzoicWindow);
@@ -113,8 +130,10 @@ function rewardedLoaderPresent(loaderUrl: string): boolean {
   const wantedPath = urlPathname(loaderUrl);
   for (const script of Array.from(document.getElementsByTagName('script'))) {
     if (!script.src) continue;
-    if (script.src === loaderUrl) return true;
-    if (wantedPath && urlPathname(script.src) === wantedPath) return true;
+    if (script.src === loaderUrl || (wantedPath && urlPathname(script.src) === wantedPath)) {
+      trackLoader(script);
+      return true;
+    }
   }
   return false;
 }
@@ -163,37 +182,200 @@ export function ensureRewardedScript(loaderUrl: string): void {
     loader.setAttribute('src', loaderUrl);
     loader.setAttribute('async', '');
     loader.setAttribute(MARKER_ATTR, 'rewarded-loader');
+    trackLoader(loader);
     target.appendChild(loader);
   }
+}
+
+function validateObject(
+  value: unknown,
+  name: string,
+): asserts value is Record<string, unknown> | undefined {
+  if (
+    value !== undefined &&
+    (value === null || typeof value !== 'object' || Array.isArray(value))
+  ) {
+    throw new TypeError(`[ezoic/react-sdk] ${name} must be an object.`);
+  }
+}
+
+function validateRewardedInput(config: unknown, text?: unknown): void {
+  validateObject(config, 'config');
+  validateObject(text, 'text');
+  const fields: Record<string, string> = {
+    minCPM: 'number',
+    rewardAmount: 'number',
+    rewardType: 'string',
+    rewardName: 'string',
+    alwaysCallback: 'boolean',
+    rewardOnNoFill: 'boolean',
+    loadingOverlay: 'boolean',
+    lockScroll: 'boolean',
+    dontAsk: 'boolean',
+    rewardKey: 'string',
+    rewardOverlayText: 'string',
+    rewardCountdownText: 'string',
+    onRequestStart: 'function',
+    onAdReady: 'function',
+    onShowStart: 'function',
+    skipNoFillOverlay: 'boolean',
+    reportFlowErrors: 'boolean',
+  };
+  for (const [key, type] of Object.entries(fields)) {
+    const value = config?.[key];
+    if (value === undefined || (key === 'minCPM' && value === null)) continue;
+    if (typeof value !== type || (type === 'number' && !Number.isFinite(value))) {
+      throw new TypeError(
+        `[ezoic/react-sdk] config.${key} must be ${type === 'number' ? 'a finite number' : `a ${type}`}.`,
+      );
+    }
+  }
+  validateObject(config?.userInfo, 'config.userInfo');
+  validateObject(config?.theme, 'config.theme');
+  for (const key of ['header', 'accept', 'cancel']) {
+    if (text?.[key] !== undefined && typeof text[key] !== 'string') {
+      throw new TypeError(`[ezoic/react-sdk] text.${key} must be a string.`);
+    }
+  }
+  if (
+    text?.body !== undefined &&
+    (!Array.isArray(text.body) || !text.body.every((line: unknown) => typeof line === 'string'))
+  ) {
+    throw new TypeError('[ezoic/react-sdk] text.body must be an array of strings.');
+  }
+}
+
+// Native flow errors must never enter its reward-on-no-fill branch.
+function terminalConfig<T extends EzoicRewardedRequestAndShowConfig>(
+  config: T | undefined,
+): T & { alwaysCallback: true; reportFlowErrors: true } {
+  return { ...config, alwaysCallback: true, reportFlowErrors: true } as T & {
+    alwaysCallback: true;
+    reportFlowErrors: true;
+  };
 }
 
 /**
  * Runs `invoke` on the rewarded API once it is reachable through the `cmd`
  * queue, resolving/rejecting the returned promise from within. Rejects
- * immediately on the server, and rejects (rather than hangs) if the loader
- * loaded but the specific method is missing.
+ * on the server, loader error/deadline, abort, or missing native method.
+ * Abort retires result delivery, not a visible ad; its lock lasts until close.
  */
 function callRewarded<T>(
   methodName: string,
   invoke: (api: EzRewardedAdsApi, resolve: (value: T) => void) => void,
+  options: EzoicRewardedCallOptions = {},
+  validate: () => void = () => undefined,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    if (!getWindow()) {
+    validate();
+    validateObject(options, 'options');
+    if (options.signal !== undefined && !(options.signal instanceof AbortSignal)) {
+      throw new TypeError('[ezoic/react-sdk] options.signal must be an AbortSignal.');
+    }
+    const w = getWindow();
+    if (!w) {
       reject(new Error('[ezoic/react-sdk] Rewarded ads are only available in the browser.'));
       return;
     }
-    pushToRewardedCmd(() => {
-      const api = getWindow()?.ezRewardedAds;
+    const timeout = options.loaderTimeoutMs ?? 15000;
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2147483647) {
+      reject(
+        new RangeError(
+          '[ezoic/react-sdk] loaderTimeoutMs must be positive and at most 2147483647.',
+        ),
+      );
+      return;
+    }
+    if (options.signal?.aborted) {
+      reject(new DOMException('Rewarded call aborted.', 'AbortError'));
+      return;
+    }
+    if (activeCalls.has(w)) {
+      reject(new Error('[ezoic/react-sdk] Rewarded ads are busy with another call.'));
+      return;
+    }
+    const token = {};
+    activeCalls.set(w, token);
+    let dispatched = false;
+    let dequeued = false;
+    let settled = false;
+    let nativeEnded = false;
+    ensureRewardedQueue(w);
+    const queue = w.ezRewardedAds!.cmd;
+    const release = (): void => {
+      if (activeCalls.get(w) === token) activeCalls.delete(w);
+    };
+    const clearWait = (removeQueued = true): void => {
+      clearTimeout(timer);
+      window.removeEventListener('error', onError, true);
+      if (removeQueued && Array.isArray(queue)) {
+        const index = queue.indexOf(run);
+        if (index !== -1) queue.splice(index, 1);
+      }
+    };
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearWait(!dequeued);
+      options.signal?.removeEventListener('abort', onAbort);
+      if (!dispatched) release();
+      reject(error);
+    };
+    const onAbort = (): void => fail(new DOMException('Rewarded call aborted.', 'AbortError'));
+    const onError = (event: Event): void => {
+      if (event.target instanceof HTMLScriptElement && isLoader(event.target)) {
+        failedLoaders.add(event.target);
+        fail(new Error('[ezoic/react-sdk] Rewarded loader failed to load.'));
+      }
+    };
+    const finish = (value: T): void => {
+      if (nativeEnded) return;
+      nativeEnded = true;
+      release();
+      if (settled) return;
+      settled = true;
+      clearWait(false);
+      options.signal?.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+    const run = (): void => {
+      if (settled || dequeued) return;
+      dequeued = true;
+      clearWait(false);
+      const api = w.ezRewardedAds;
       if (!api || typeof api[methodName as keyof EzRewardedAdsApi] !== 'function') {
-        reject(new Error(`[ezoic/react-sdk] window.ezRewardedAds.${methodName} is not available.`));
+        fail(new Error(`[ezoic/react-sdk] window.ezRewardedAds.${methodName} is not available.`));
         return;
       }
       try {
-        invoke(api, resolve);
-      } catch (err) {
-        reject(err instanceof Error ? err : new Error(String(err)));
+        validate();
+        dispatched = true;
+        invoke(api, finish);
+      } catch (error) {
+        release();
+        fail(error instanceof Error ? error : new Error(String(error)));
       }
-    });
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    window.addEventListener('error', onError, true);
+    const timer = setTimeout(
+      () => fail(new Error('[ezoic/react-sdk] Rewarded loader timed out.')),
+      timeout,
+    );
+    try {
+      queue.push(run);
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error(String(error)));
+    }
+    // A recovered loader executes immediately even if an older failed node remains.
+    if (
+      !dispatched &&
+      !settled &&
+      Array.from(document.scripts).some((script) => isLoader(script) && failedLoaders.has(script))
+    ) {
+      fail(new Error('[ezoic/react-sdk] Rewarded loader failed to load.'));
+    }
   });
 }
 
@@ -213,10 +395,16 @@ export function registerRewarded(): void {
  */
 export function requestRewarded(
   config?: EzoicRewardedRequestConfig,
+  options?: EzoicRewardedCallOptions,
 ): Promise<EzoicRewardedRequestOutcome> {
-  return callRewarded<EzoicRewardedRequestOutcome>('request', (api, resolve) => {
-    api.request!((data) => resolve(data), config);
-  });
+  return callRewarded<EzoicRewardedRequestOutcome>(
+    'request',
+    (api, resolve) => {
+      api.request!((data) => resolve(data), config);
+    },
+    options,
+    () => validateRewardedInput(config),
+  );
 }
 
 /**
@@ -226,10 +414,18 @@ export function requestRewarded(
  * request() first' }` (it never hangs). Most callers should use
  * {@link requestAndShowRewarded} or {@link requestRewardedWithOverlay} instead.
  */
-export function showRewarded(config?: EzoicRewardedShowConfig): Promise<EzoicRewardedShowOutcome> {
-  return callRewarded<EzoicRewardedShowOutcome>('show', (api, resolve) => {
-    api.show!((data) => resolve(data), config);
-  });
+export function showRewarded(
+  config?: EzoicRewardedShowConfig,
+  options?: EzoicRewardedCallOptions,
+): Promise<EzoicRewardedShowOutcome> {
+  return callRewarded<EzoicRewardedShowOutcome>(
+    'show',
+    (api, resolve) => {
+      api.show!((data) => resolve(data), config);
+    },
+    options,
+    () => validateRewardedInput(config),
+  );
 }
 
 /**
@@ -238,10 +434,16 @@ export function showRewarded(config?: EzoicRewardedShowConfig): Promise<EzoicRew
  */
 export function requestAndShowRewarded(
   config?: EzoicRewardedRequestAndShowConfig,
+  options?: EzoicRewardedCallOptions,
 ): Promise<EzoicRewardedShowOutcome> {
-  return callRewarded<EzoicRewardedShowOutcome>('requestAndShow', (api, resolve) => {
-    api.requestAndShow!((data) => resolve(data), config);
-  });
+  return callRewarded<EzoicRewardedShowOutcome>(
+    'requestAndShow',
+    (api, resolve) => {
+      api.requestAndShow!((data) => resolve(data), terminalConfig(config));
+    },
+    options,
+    () => validateRewardedInput(config),
+  );
 }
 
 /**
@@ -253,10 +455,16 @@ export function requestAndShowRewarded(
 export function requestRewardedWithOverlay(
   text?: EzoicRewardedOverlayText,
   config?: EzoicRewardedOverlayConfig,
+  options?: EzoicRewardedCallOptions,
 ): Promise<EzoicRewardedShowOutcome> {
-  return callRewarded<EzoicRewardedShowOutcome>('requestWithOverlay', (api, resolve) => {
-    api.requestWithOverlay!((data) => resolve(data), text, config);
-  });
+  return callRewarded<EzoicRewardedShowOutcome>(
+    'requestWithOverlay',
+    (api, resolve) => {
+      api.requestWithOverlay!((data) => resolve(data), text, terminalConfig(config));
+    },
+    options,
+    () => validateRewardedInput(config, text),
+  );
 }
 
 /**
