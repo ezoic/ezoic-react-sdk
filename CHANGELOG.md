@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated development dependencies: `@types/react` to 18.3.33,
+  `typescript-eslint` to 8.77.0, and the test-only `parse5` dependency to 8.1.1
+  (GHSA-wp8c-jm64-5g84).
 - Updated development tooling: Prettier to 3.10.3 and `typescript-eslint` to 8.76.0.
   Development lockfiles now resolve `semver` 6.3.2 / 7.8.6 (GHSA-rfgr-cjwv-66j6); the
   published package has no runtime dependencies and is unaffected.
