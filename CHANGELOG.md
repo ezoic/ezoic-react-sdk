@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated development tooling: `eslint-config-prettier` to 10.3.0 and
+  `typescript-eslint` to 8.79.0.
 - Updated development dependencies: `@types/react` to 18.3.33,
   `typescript-eslint` to 8.77.0, and the test-only `parse5` dependency to 8.1.1
   (GHSA-wp8c-jm64-5g84).
